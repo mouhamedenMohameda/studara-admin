@@ -33,6 +33,7 @@ import { extractUploadText, normalizeExtractedText } from '../services/courseUpl
 import { generateStructuredCourseSummary, type OutputLanguage, type SummaryLevel } from '../services/courseSummaryStructuredService';
 import { renderCourseSummaryPdf } from '../services/courseSummaryPdfService';
 import { toUserFacingAiError } from '../services/aiUserError';
+import { renderExerciseCorrectionPdf } from '../services/exerciseCorrectionPdfService';
 
 const router = Router();
 router.use(authenticate);
@@ -342,6 +343,483 @@ router.get('/course-summaries/:id/export.pdf', async (req: AuthRequest, res) => 
   const pdf = await renderCourseSummaryPdf(row.result_json);
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="resume-${id}.pdf"`);
+  return res.send(pdf);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Correction IA d'exercices (upload + OCR/vision + correction + export PDF)
+// ─────────────────────────────────────────────────────────────────────────────
+
+type ExerciseDocStatus = 'UPLOADED' | 'TEXT_EXTRACTING' | 'TEXT_READY' | 'FAILED';
+type ExerciseJobStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+type ExerciseSubject =
+  | 'mathematiques'
+  | 'physique'
+  | 'chimie'
+  | 'economie'
+  | 'comptabilite'
+  | 'finance'
+  | 'informatique'
+  | 'biologie'
+  | 'medecine';
+
+function parseJsonObjectFromText(raw: string): any | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+
+  // 1) Direct JSON
+  try {
+    return JSON.parse(s);
+  } catch {}
+
+  // 2) ```json ... ``` fenced block
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenced?.[1]) {
+    const inner = fenced[1].trim();
+    try {
+      return JSON.parse(inner);
+    } catch {}
+  }
+
+  // 3) Best-effort: substring from first "{" to last "}"
+  const first = s.indexOf('{');
+  const last = s.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    const sub = s.slice(first, last + 1);
+    try {
+      return JSON.parse(sub);
+    } catch {}
+  }
+
+  return null;
+}
+
+async function groqExerciseOcrFromImage(imageBase64: string, mimeType: 'image/jpeg' | 'image/png'): Promise<{
+  text: string;
+  confidence: number;
+  warnings: string[];
+}> {
+  const prompt = [
+    "Tu fais une extraction OCR fidèle d'un énoncé d'exercice à partir d'une image.",
+    "Règles:",
+    "- Ne pas inventer. Si une partie est illisible, écris [ILLISIBLE] à l'endroit et ajoute un warning.",
+    "- Préserver les symboles, unités, exposants, indices, fractions si possible (texte).",
+    "- Retourne UNIQUEMENT un JSON strict avec: { text, confidence, warnings }.",
+    "",
+    "confidence: nombre entre 0 et 1 estimant la lisibilité globale.",
+  ].join('\n');
+
+  const raw = hasGeminiKey()
+    ? await geminiVisionPrompt(imageBase64, mimeType, prompt, 2500)
+    : await groqVision(imageBase64, prompt);
+
+  const json = parseJsonObjectFromText(raw);
+  if (!json) {
+    return { text: raw.slice(0, 12000), confidence: 0.4, warnings: ['Extraction non structurée (fallback).'] };
+  }
+  const text = typeof json.text === 'string' ? json.text : '';
+  const confidence = typeof json.confidence === 'number' ? Math.max(0, Math.min(1, json.confidence)) : 0.5;
+  const warnings = Array.isArray(json.warnings) ? json.warnings.filter((w: any) => typeof w === 'string') : [];
+  return { text, confidence, warnings };
+}
+
+async function groqExerciseCorrection(params: {
+  subject: ExerciseSubject;
+  statementText: string;
+  studentAnswer?: string;
+  outputLanguage: OutputLanguage;
+}): Promise<{ result: any; warnings: string[]; confidence: number; model: string }> {
+  const requireLatex = params.subject === 'mathematiques';
+  const medical = params.subject === 'medecine';
+
+  const sys = [
+    "Tu es un correcteur d'exercices universitaire. Tu dois être fiable et pédagogique.",
+    "Contraintes:",
+    "- N'invente jamais une donnée absente de l'énoncé.",
+    "- Si l'énoncé est ambigu, flou, incomplet, tu le dis et tu ajoutes des avertissements.",
+    "- Donne une correction étape par étape, méthode, résultat final, erreurs fréquentes, résumé, exercice similaire.",
+    "- Si une réponse étudiant est fournie: identifier erreurs, pourquoi c'est faux, et proposer correction propre.",
+    medical ? "- Médecine: rappeler que c'est pédagogique, pas un avis médical." : "",
+    "",
+    "Retourne UNIQUEMENT un JSON valide avec les clés:",
+    "{",
+    '  "statement": string,',
+    '  "confidence": number,',
+    '  "correction_step_by_step": string,',
+    '  "method_explanation": string,',
+    '  "final_answer": string,',
+    '  "common_errors": string[],',
+    '  "method_summary": string,',
+    '  "similar_exercise": string,',
+    '  "student_answer_feedback"?: { "errors": { "excerpt": string, "why_wrong": string, "fix": string }[], "corrected_solution": string },',
+    '  "latex"?: { "enabled": boolean },',
+    '  "medical_disclaimer"?: string',
+    "}",
+  ].filter(Boolean).join('\n');
+
+  const user = [
+    `Matière: ${params.subject}`,
+    `Langue: ${params.outputLanguage}`,
+    requireLatex ? "Important: utilise des notations LaTeX dans les parties mathématiques (ex: \\(x^2\\), \\[...\\])." : "",
+    "",
+    "Énoncé:",
+    params.statementText,
+    "",
+    params.studentAnswer ? "Réponse étudiant:\n" + params.studentAnswer : "",
+  ].filter(Boolean).join('\n');
+
+  const model = 'llama-3.3-70b-versatile';
+  const raw = await groqChat(
+    [{ role: 'system', content: sys }, { role: 'user', content: user }],
+    model,
+    2200,
+  );
+
+  const json = parseJsonObjectFromText(raw);
+  if (!json) {
+    return {
+      model,
+      result: {
+        statement: params.statementText,
+        confidence: 0.35,
+        correction_step_by_step: raw,
+        method_explanation: '',
+        final_answer: '',
+        common_errors: [],
+        method_summary: '',
+        similar_exercise: '',
+        latex: { enabled: requireLatex },
+        medical_disclaimer: medical ? "Usage pédagogique uniquement — pas un avis médical." : undefined,
+      },
+      warnings: ['Réponse non structurée (fallback).'],
+      confidence: 0.35,
+    };
+  }
+
+  const confidence = typeof json.confidence === 'number' ? Math.max(0, Math.min(1, json.confidence)) : 0.6;
+  const warnings: string[] = [];
+  if (confidence < 0.65) warnings.push('Confiance faible — énoncé possiblement flou/incomplet.');
+  if (medical && typeof json.medical_disclaimer !== 'string') {
+    json.medical_disclaimer = "Usage pédagogique uniquement — pas un avis médical.";
+  }
+  // Never trust model for statement: enforce server-side canonical statement.
+  json.statement = params.statementText;
+  if (!json.latex) json.latex = { enabled: requireLatex };
+  if (json?.latex && typeof json.latex.enabled !== 'boolean') json.latex.enabled = requireLatex;
+  return { result: json, warnings, confidence, model };
+}
+
+router.post('/exercise-corrections/documents/text', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const schema = z.object({ statementText: z.string().min(10).max(8000) });
+    const body = schema.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ error: body.error.flatten() });
+
+    const ins = await pool.query<{ id: string }>(
+      `INSERT INTO ai_exercise_documents (user_id, source_type, status, statement_text, warnings_json, extracted_at)
+       VALUES ($1, 'text', 'TEXT_READY', $2, '[]'::jsonb, NOW())
+       RETURNING id`,
+      [userId, body.data.statementText.trim()],
+    );
+    return res.json({ documentId: ins.rows[0]!.id, status: 'TEXT_READY' as ExerciseDocStatus });
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.post('/exercise-corrections/documents', upload.single('file'), validateFileType, async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const file = (req as any).file as Express.Multer.File | undefined;
+    if (!file) return res.status(400).json({ error: 'Missing file' });
+
+    const ins = await pool.query<{ id: string }>(
+      `INSERT INTO ai_exercise_documents (user_id, source_type, original_name, mime_type, size_bytes, storage_path, status)
+       VALUES ($1, 'file', $2, $3, $4, $5, 'UPLOADED')
+       RETURNING id`,
+      [userId, file.originalname, file.mimetype || 'application/octet-stream', file.size, file.path],
+    );
+    const documentId = ins.rows[0]!.id;
+    res.json({ documentId, status: 'UPLOADED' as ExerciseDocStatus });
+
+    if (running[documentId]) return;
+    running[documentId] = true;
+    (async () => {
+      try {
+        await pool.query(
+          `UPDATE ai_exercise_documents SET status='TEXT_EXTRACTING', error_message=NULL WHERE id=$1 AND user_id=$2`,
+          [documentId, userId],
+        );
+
+        const isImage = String(file.mimetype || '').startsWith('image/');
+        if (isImage) {
+          const b64 = (await import('fs')).default.readFileSync(file.path).toString('base64');
+          const mt = file.mimetype === 'image/png' ? 'image/png' : 'image/jpeg';
+          const ocr = await groqExerciseOcrFromImage(b64, mt);
+          await pool.query(
+            `UPDATE ai_exercise_documents
+             SET status='TEXT_READY', statement_text=$1, ocr_provider=$2, ocr_confidence=$3,
+                 warnings_json=$4::jsonb, extracted_at=NOW(), error_message=NULL
+             WHERE id=$5 AND user_id=$6`,
+            [
+              ocr.text,
+              hasGeminiKey() ? 'gemini' : 'groq_vision',
+              ocr.confidence,
+              JSON.stringify(ocr.warnings || []),
+              documentId,
+              userId,
+            ],
+          );
+        } else {
+          const extracted = await extractUploadText({
+            filePath: file.path,
+            originalName: file.originalname,
+            mimeType: file.mimetype || 'application/octet-stream',
+          });
+          const norm = normalizeExtractedText(extracted.text);
+          await pool.query(
+            `UPDATE ai_exercise_documents
+             SET status='TEXT_READY', statement_text=$1, extracted_at=NOW(), error_message=NULL
+             WHERE id=$2 AND user_id=$3`,
+            [norm.cleaned, documentId, userId],
+          );
+        }
+      } catch (e: any) {
+        await pool.query(
+          `UPDATE ai_exercise_documents SET status='FAILED', error_message=$1 WHERE id=$2 AND user_id=$3`,
+          [String(e?.message || e), documentId, userId],
+        );
+      } finally {
+        delete running[documentId];
+      }
+    })().catch(() => {});
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.get('/exercise-corrections/documents/:id', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const r = await pool.query(
+    `SELECT id, status, error_message FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+    [id, userId],
+  );
+  const row = r.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  return res.json({ status: row.status, errorMessage: row.error_message });
+});
+
+router.post('/exercise-corrections', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const schema = z.object({
+      documentId: z.string().uuid(),
+      subject: z.enum(['mathematiques','physique','chimie','economie','comptabilite','finance','informatique','biologie','medecine']),
+      studentAnswer: z.string().max(8000).optional(),
+      outputLanguage: z.enum(['fr', 'ar', 'en', 'fr_ar']).default('fr'),
+    });
+    const body = schema.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ error: body.error.flatten() });
+
+    const doc = await pool.query<{ status: string; statement_text: string | null; warnings_json: any }>(
+      `SELECT status, statement_text, warnings_json FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+      [body.data.documentId, userId],
+    );
+    const d = doc.rows[0];
+    if (!d) return res.status(404).json({ error: 'Document not found' });
+    if (d.status !== 'TEXT_READY' || !d.statement_text) return res.status(400).json({ error: 'Text not ready yet' });
+
+    const ins = await pool.query<{ id: string }>(
+      `INSERT INTO ai_exercise_corrections (user_id, document_id, status, subject, student_answer, output_language, started_at)
+       VALUES ($1, $2, 'PENDING', $3, $4, $5, NOW())
+       RETURNING id`,
+      [userId, body.data.documentId, body.data.subject, body.data.studentAnswer ?? null, body.data.outputLanguage],
+    );
+    const correctionId = ins.rows[0]!.id;
+    res.json({ correctionId, status: 'PENDING' as ExerciseJobStatus });
+
+    if (running[correctionId]) return;
+    running[correctionId] = true;
+    (async () => {
+      try {
+        await pool.query(`UPDATE ai_exercise_corrections SET status='RUNNING' WHERE id=$1 AND user_id=$2`, [correctionId, userId]);
+        const out = await groqExerciseCorrection({
+          subject: body.data.subject as ExerciseSubject,
+          statementText: d.statement_text!,
+          studentAnswer: body.data.studentAnswer,
+          outputLanguage: body.data.outputLanguage as OutputLanguage,
+        });
+        const mergedWarnings = [
+          ...(Array.isArray(d.warnings_json) ? d.warnings_json : []),
+          ...(out.warnings || []),
+        ];
+        await pool.query(
+          `UPDATE ai_exercise_corrections
+           SET status='COMPLETED', model=$1, confidence=$2, result_json=$3::jsonb, warnings_json=$4::jsonb, error_message=NULL, completed_at=NOW()
+           WHERE id=$5 AND user_id=$6`,
+          [out.model, out.confidence, JSON.stringify(out.result), JSON.stringify(mergedWarnings), correctionId, userId],
+        );
+      } catch (e: any) {
+        const raw = String(e?.message || e);
+        const friendly = toUserFacingAiError(raw);
+        await pool.query(
+          `UPDATE ai_exercise_corrections SET status='FAILED', error_message=$1, completed_at=NOW() WHERE id=$2 AND user_id=$3`,
+          [friendly, correctionId, userId],
+        );
+      } finally {
+        delete running[correctionId];
+      }
+    })().catch(() => {});
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.get('/exercise-corrections/:id', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const r = await pool.query(
+    `SELECT id, status, result_json, warnings_json, error_message
+     FROM ai_exercise_corrections WHERE id=$1 AND user_id=$2 LIMIT 1`,
+    [id, userId],
+  );
+  const row = r.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  return res.json({
+    status: row.status,
+    result: row.result_json,
+    warnings: row.warnings_json,
+    errorMessage: row.error_message,
+  });
+});
+
+router.post('/exercise-corrections/:id/simplify', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const id = req.params.id;
+    const r = await pool.query<{ status: string; result_json: any; subject: ExerciseSubject; output_language: OutputLanguage; student_answer: string | null }>(
+      `SELECT status, result_json, subject, output_language, student_answer
+       FROM ai_exercise_corrections WHERE id=$1 AND user_id=$2 LIMIT 1`,
+      [id, userId],
+    );
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    if (row.status !== 'COMPLETED' || !row.result_json) return res.status(400).json({ error: 'Not ready' });
+
+    const originalStatement = String(row.result_json.statement || '');
+    const requireLatex = row.subject === 'mathematiques';
+    const medical = row.subject === 'medecine';
+
+    const sys = [
+      "Tu es un correcteur d'exercices universitaire.",
+      "Ta tâche: réexpliquer PLUS SIMPLEMENT la solution, sans perdre la rigueur.",
+      "Contraintes: ne pas inventer de données absentes.",
+      "Retourne UNIQUEMENT un JSON valide ExerciseCorrectionResult (mêmes clés).",
+    ].join('\n');
+
+    const user = [
+      `Matière: ${row.subject}`,
+      `Langue: ${row.output_language}`,
+      requireLatex ? "Important: utilise des notations LaTeX dans les parties mathématiques (ex: \\(x^2\\), \\[...\\])." : "",
+      medical ? "Médecine: ajoute un rappel pédagogique (pas avis médical)." : "",
+      "",
+      "Énoncé (canonique):",
+      originalStatement,
+      "",
+      "Voici la correction actuelle (JSON) à simplifier:",
+      JSON.stringify(row.result_json),
+    ].filter(Boolean).join('\n');
+
+    const raw = await groqChat(
+      [{ role: 'system', content: sys }, { role: 'user', content: user }],
+      'llama-3.3-70b-versatile',
+      2200,
+      undefined,
+      0.2,
+    );
+
+    const json = parseJsonObjectFromText(raw);
+    const out = !json
+      ? await groqExerciseCorrection({
+          subject: row.subject,
+          statementText: originalStatement,
+          studentAnswer: row.student_answer ?? undefined,
+          outputLanguage: row.output_language,
+        })
+      : {
+          model: 'llama-3.3-70b-versatile',
+          confidence: typeof json.confidence === 'number' ? Math.max(0, Math.min(1, json.confidence)) : 0.6,
+          warnings: [],
+          result: {
+            ...json,
+            statement: originalStatement,
+            latex: { enabled: requireLatex },
+            medical_disclaimer: medical ? "Usage pédagogique uniquement — pas un avis médical." : json.medical_disclaimer,
+          },
+        };
+
+    await pool.query(
+      `UPDATE ai_exercise_corrections SET result_json=$1::jsonb, confidence=$2, model=$3 WHERE id=$4 AND user_id=$5`,
+      [JSON.stringify(out.result), out.confidence, out.model, id, userId],
+    );
+    return res.json({ result: out.result });
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.post('/exercise-corrections/:id/similar-exercise', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const id = req.params.id;
+    const r = await pool.query<{ status: string; result_json: any; subject: ExerciseSubject; output_language: OutputLanguage }>(
+      `SELECT status, result_json, subject, output_language
+       FROM ai_exercise_corrections WHERE id=$1 AND user_id=$2 LIMIT 1`,
+      [id, userId],
+    );
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    if (row.status !== 'COMPLETED' || !row.result_json) return res.status(400).json({ error: 'Not ready' });
+
+    const out = await groqExerciseCorrection({
+      subject: row.subject,
+      statementText: String(row.result_json.statement || '') + '\n\nGénère uniquement un exercice similaire (sans solution).',
+      outputLanguage: row.output_language,
+    });
+    const similar = typeof out.result?.similar_exercise === 'string' ? out.result.similar_exercise : '';
+
+    const merged = { ...(row.result_json || {}), similar_exercise: similar };
+    await pool.query(
+      `UPDATE ai_exercise_corrections SET result_json=$1::jsonb WHERE id=$2 AND user_id=$3`,
+      [JSON.stringify(merged), id, userId],
+    );
+    return res.json({ similar_exercise: similar });
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.get('/exercise-corrections/:id/export.pdf', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const r = await pool.query<{ status: string; result_json: any; warnings_json: any; created_at: string }>(
+    `SELECT status, result_json, warnings_json, created_at
+     FROM ai_exercise_corrections WHERE id=$1 AND user_id=$2 LIMIT 1`,
+    [id, userId],
+  );
+  const row = r.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  if (row.status !== 'COMPLETED' || !row.result_json) return res.status(400).json({ error: 'Not ready' });
+
+  const pdf = await renderExerciseCorrectionPdf({
+    result: row.result_json,
+    warnings: Array.isArray(row.warnings_json) ? row.warnings_json : [],
+    createdAt: row.created_at,
+  });
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="correction-${id}.pdf"`);
   return res.send(pdf);
 });
 

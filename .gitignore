@@ -12,3 +12,6 @@ dist/
 uploads/*
 !uploads/.gitkeep
 
+# Local notes / scratch
+AMELIORATIONS.txt
+

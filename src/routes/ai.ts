@@ -34,6 +34,7 @@ import { generateStructuredCourseSummary, type OutputLanguage, type SummaryLevel
 import { renderCourseSummaryPdf } from '../services/courseSummaryPdfService';
 import { toUserFacingAiError } from '../services/aiUserError';
 import { renderExerciseCorrectionPdf } from '../services/exerciseCorrectionPdfService';
+import { estimateAiSummaryPriceMru } from '../services/aiDocumentPricing';
 
 const router = Router();
 router.use(authenticate);
@@ -48,44 +49,21 @@ function entitlementTruthy(value: unknown): boolean {
   return false;
 }
 
-function estimateAiSummaryPriceMru(params: {
-  pageCount: number | null;
-  wordCount: number;
-}): { priceMru: number; basis: 'pages' | 'words' | 'fallback' } {
-  const { pageCount, wordCount } = params;
-
-  // Business rule: 2 MRU max for 50 pages => 0.04 MRU / page.
-  // Words rule: 50 pages ~= 25k words => 2 MRU => 0.08 MRU / 1k words.
-  const perPageMru = 0.04;
-  const per1kWordsMru = 0.08;
-
-  const pagesPrice = typeof pageCount === 'number' && pageCount > 0 ? pageCount * perPageMru : null;
-  const wordsPrice = wordCount > 0 ? (wordCount / 1000) * per1kWordsMru : null;
-
-  const raw =
-    pagesPrice == null && wordsPrice == null
-      ? 1
-      : Math.max(pagesPrice ?? 0, wordsPrice ?? 0);
-
-  // Wallet amounts are integers (MRU). Round up and clamp minimum to 1 MRU.
-  let priceMru = Math.max(1, Math.ceil(raw));
-
-  // Hard cap for <= 50 pages.
-  if (pageCount && pageCount <= 50) priceMru = Math.min(priceMru, 2);
-
-  const basis: 'pages' | 'words' | 'fallback' =
-    pagesPrice == null && wordsPrice == null
-      ? 'fallback'
-      : (pagesPrice ?? 0) >= (wordsPrice ?? 0) ? 'pages' : 'words';
-
-  return { priceMru, basis };
-}
-
 async function ensureAiSummaryWalletHasEnough(params: {
   userId: string;
   requiredMru: number;
 }): Promise<{ ok: true; balanceMru: number } | { ok: false; balanceMru: number }> {
   const w = await getWallet(params.userId, 'ai_summary');
+  const balance = w.balanceMru ?? 0;
+  if (balance >= params.requiredMru) return { ok: true, balanceMru: balance };
+  return { ok: false, balanceMru: balance };
+}
+
+async function ensureExerciseCorrectionWalletHasEnough(params: {
+  userId: string;
+  requiredMru: number;
+}): Promise<{ ok: true; balanceMru: number } | { ok: false; balanceMru: number }> {
+  const w = await getWallet(params.userId, 'ai_exercise_correction');
   const balance = w.balanceMru ?? 0;
   if (balance >= params.requiredMru) return { ok: true, balanceMru: balance };
   return { ok: false, balanceMru: balance };
@@ -516,11 +494,12 @@ router.post('/exercise-corrections/documents/text', async (req: AuthRequest, res
     const body = schema.safeParse(req.body);
     if (!body.success) return res.status(400).json({ error: body.error.flatten() });
 
+    const norm = normalizeExtractedText(body.data.statementText.trim());
     const ins = await pool.query<{ id: string }>(
-      `INSERT INTO ai_exercise_documents (user_id, source_type, status, statement_text, warnings_json, extracted_at)
-       VALUES ($1, 'text', 'TEXT_READY', $2, '[]'::jsonb, NOW())
+      `INSERT INTO ai_exercise_documents (user_id, source_type, status, statement_text, warnings_json, extracted_at, page_count, word_count)
+       VALUES ($1, 'text', 'TEXT_READY', $2, '[]'::jsonb, NOW(), NULL, $3)
        RETURNING id`,
-      [userId, body.data.statementText.trim()],
+      [userId, norm.cleaned, norm.wordCount],
     );
     return res.json({ documentId: ins.rows[0]!.id, status: 'TEXT_READY' as ExerciseDocStatus });
   } catch (e: any) {
@@ -557,16 +536,19 @@ router.post('/exercise-corrections/documents', upload.single('file'), validateFi
           const b64 = (await import('fs')).default.readFileSync(file.path).toString('base64');
           const mt = file.mimetype === 'image/png' ? 'image/png' : 'image/jpeg';
           const ocr = await groqExerciseOcrFromImage(b64, mt);
+          const norm = normalizeExtractedText(ocr.text);
           await pool.query(
             `UPDATE ai_exercise_documents
              SET status='TEXT_READY', statement_text=$1, ocr_provider=$2, ocr_confidence=$3,
-                 warnings_json=$4::jsonb, extracted_at=NOW(), error_message=NULL
-             WHERE id=$5 AND user_id=$6`,
+                 warnings_json=$4::jsonb, extracted_at=NOW(), error_message=NULL,
+                 page_count=1, word_count=$5
+             WHERE id=$6 AND user_id=$7`,
             [
-              ocr.text,
+              norm.cleaned,
               hasGeminiKey() ? 'gemini' : 'groq_vision',
               ocr.confidence,
               JSON.stringify(ocr.warnings || []),
+              norm.wordCount,
               documentId,
               userId,
             ],
@@ -580,9 +562,10 @@ router.post('/exercise-corrections/documents', upload.single('file'), validateFi
           const norm = normalizeExtractedText(extracted.text);
           await pool.query(
             `UPDATE ai_exercise_documents
-             SET status='TEXT_READY', statement_text=$1, extracted_at=NOW(), error_message=NULL
-             WHERE id=$2 AND user_id=$3`,
-            [norm.cleaned, documentId, userId],
+             SET status='TEXT_READY', statement_text=$1, extracted_at=NOW(), error_message=NULL,
+                 page_count=$2, word_count=$3
+             WHERE id=$4 AND user_id=$5`,
+            [norm.cleaned, extracted.pageCount, norm.wordCount, documentId, userId],
           );
         }
       } catch (e: any) {
@@ -599,16 +582,118 @@ router.post('/exercise-corrections/documents', upload.single('file'), validateFi
   }
 });
 
+router.get('/exercise-corrections/documents/:id/pricing', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  try {
+    const r = await pool.query<{
+      status: string;
+      error_message: string | null;
+      page_count: number | null;
+      word_count: number | null;
+      statement_text: string | null;
+      mime_type: string | null;
+      source_type: string;
+    }>(
+      `SELECT status, error_message, page_count, word_count, statement_text, mime_type, source_type
+       FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+      [id, userId],
+    );
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ error: 'Not found' });
+
+    const w = await getWallet(userId, 'ai_exercise_correction');
+    if (row.status !== 'TEXT_READY' || !row.statement_text) {
+      return res.json({
+        status: row.status,
+        errorMessage: row.error_message,
+        feature_key: 'ai_exercise_correction',
+        balance_mru: w.balanceMru ?? 0,
+        pricing: null,
+      });
+    }
+
+    const wordCount =
+      typeof row.word_count === 'number' && row.word_count >= 0
+        ? row.word_count
+        : normalizeExtractedText(row.statement_text || '').wordCount;
+    const pageCount =
+      typeof row.page_count === 'number' && row.page_count > 0
+        ? row.page_count
+        : String(row.mime_type || '').startsWith('image/')
+          ? 1
+          : null;
+
+    const pricing = estimateAiSummaryPriceMru({ pageCount, wordCount });
+    const isPhoto = String(row.mime_type || '').startsWith('image/');
+
+    return res.json({
+      status: row.status,
+      feature_key: 'ai_exercise_correction',
+      balance_mru: w.balanceMru ?? 0,
+      page_count: pageCount,
+      word_count: wordCount,
+      is_photo: isPhoto,
+      source_type: row.source_type,
+      pricing: {
+        price_mru: pricing.priceMru,
+        basis: pricing.basis,
+        per_page_mru: 0.04,
+        per_1k_words_mru: 0.08,
+        cap_mru_for_up_to_50_pages: 2,
+      },
+    });
+  } catch (e: any) {
+    const msg = String(e?.message || e);
+    if (msg.includes('page_count') || msg.includes('word_count')) {
+      return res.status(503).json({
+        error: 'pricing_unavailable',
+        message: 'Migration DB requise (page_count / word_count sur ai_exercise_documents).',
+      });
+    }
+    return res.status(500).json({ error: msg });
+  }
+});
+
 router.get('/exercise-corrections/documents/:id', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
   const id = req.params.id;
-  const r = await pool.query(
-    `SELECT id, status, error_message FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
-    [id, userId],
-  );
-  const row = r.rows[0];
-  if (!row) return res.status(404).json({ error: 'Not found' });
-  return res.json({ status: row.status, errorMessage: row.error_message });
+  try {
+    const r = await pool.query<{
+      status: string;
+      error_message: string | null;
+      page_count: number | null;
+      word_count: number | null;
+      mime_type: string | null;
+      source_type: string;
+    }>(
+      `SELECT status, error_message, page_count, word_count, mime_type, source_type
+       FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+      [id, userId],
+    );
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    return res.json({
+      status: row.status,
+      errorMessage: row.error_message,
+      pageCount: row.page_count,
+      wordCount: row.word_count,
+      mimeType: row.mime_type,
+      sourceType: row.source_type,
+    });
+  } catch (e: any) {
+    const msg = String(e?.message || e);
+    if (msg.includes('page_count') || msg.includes('word_count')) {
+      const r2 = await pool.query(
+        `SELECT id, status, error_message FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+        [id, userId],
+      );
+      const row2 = r2.rows[0];
+      if (!row2) return res.status(404).json({ error: 'Not found' });
+      return res.json({ status: row2.status, errorMessage: row2.error_message, pageCount: null, wordCount: null, mimeType: null, sourceType: null });
+    }
+    return res.status(500).json({ error: msg });
+  }
 });
 
 router.post('/exercise-corrections', async (req: AuthRequest, res) => {
@@ -623,13 +708,56 @@ router.post('/exercise-corrections', async (req: AuthRequest, res) => {
     const body = schema.safeParse(req.body);
     if (!body.success) return res.status(400).json({ error: body.error.flatten() });
 
-    const doc = await pool.query<{ status: string; statement_text: string | null; warnings_json: any }>(
-      `SELECT status, statement_text, warnings_json FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
-      [body.data.documentId, userId],
-    );
+    let doc: { rows: Array<{ status: string; statement_text: string | null; warnings_json: any; page_count: number | null; word_count: number | null; mime_type: string | null }> };
+    try {
+      doc = await pool.query(
+        `SELECT status, statement_text, warnings_json, page_count, word_count, mime_type
+         FROM ai_exercise_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+        [body.data.documentId, userId],
+      );
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      if (msg.includes('page_count') || msg.includes('word_count')) {
+        return res.status(503).json({
+          error: 'server_misconfigured',
+          message: 'Migration DB requise (page_count / word_count).',
+        });
+      }
+      throw e;
+    }
+
     const d = doc.rows[0];
     if (!d) return res.status(404).json({ error: 'Document not found' });
     if (d.status !== 'TEXT_READY' || !d.statement_text) return res.status(400).json({ error: 'Text not ready yet' });
+
+    const wordCount =
+      typeof d.word_count === 'number' && d.word_count >= 0
+        ? d.word_count
+        : normalizeExtractedText(d.statement_text || '').wordCount;
+    const pageCount =
+      typeof d.page_count === 'number' && d.page_count > 0
+        ? d.page_count
+        : String(d.mime_type || '').startsWith('image/')
+          ? 1
+          : null;
+
+    const pricing = estimateAiSummaryPriceMru({ pageCount, wordCount });
+    const walletCheck = await ensureExerciseCorrectionWalletHasEnough({
+      userId,
+      requiredMru: pricing.priceMru,
+    });
+    if (!walletCheck.ok) {
+      return res.status(402).json({
+        error: 'wallet_insufficient',
+        code: 'wallet_insufficient',
+        feature_key: 'ai_exercise_correction',
+        required_mru: pricing.priceMru,
+        balance_mru: walletCheck.balanceMru,
+        page_count: pageCount,
+        word_count: wordCount,
+        basis: pricing.basis,
+      });
+    }
 
     const ins = await pool.query<{ id: string }>(
       `INSERT INTO ai_exercise_corrections (user_id, document_id, status, subject, student_answer, output_language, started_at)
@@ -638,7 +766,8 @@ router.post('/exercise-corrections', async (req: AuthRequest, res) => {
       [userId, body.data.documentId, body.data.subject, body.data.studentAnswer ?? null, body.data.outputLanguage],
     );
     const correctionId = ins.rows[0]!.id;
-    res.json({ correctionId, status: 'PENDING' as ExerciseJobStatus });
+    const priceMru = pricing.priceMru;
+    res.json({ correctionId, status: 'PENDING' as ExerciseJobStatus, price_mru: priceMru });
 
     if (running[correctionId]) return;
     running[correctionId] = true;
@@ -661,6 +790,16 @@ router.post('/exercise-corrections', async (req: AuthRequest, res) => {
            WHERE id=$5 AND user_id=$6`,
           [out.model, out.confidence, JSON.stringify(out.result), JSON.stringify(mergedWarnings), correctionId, userId],
         );
+        try {
+          await deductFromWallet(
+            userId,
+            'ai_exercise_correction',
+            priceMru,
+            `Correction IA — ${pageCount ?? 'n/a'} p., ${wordCount} mots (${pricing.basis})`,
+          );
+        } catch (we) {
+          console.error('[exercise-corrections] wallet debit failed', we);
+        }
       } catch (e: any) {
         const raw = String(e?.message || e);
         const friendly = toUserFacingAiError(raw);

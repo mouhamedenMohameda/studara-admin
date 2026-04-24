@@ -70,7 +70,7 @@ export async function extractCourseTextForSummary(
     resource_type: string;
     tags: string[];
   },
-): Promise<{ text: string; source: CourseTextSource; truncated: boolean }> {
+): Promise<{ text: string; source: CourseTextSource; truncated: boolean; pageCount: number | null; wordCount: number }> {
   const tags = (meta.tags || []).join(', ');
   const fallback = [
     'Contenu fourni (métadonnées uniquement — pas de texte extractible du fichier sur le serveur) :',
@@ -85,23 +85,33 @@ export async function extractCourseTextForSummary(
     .join('\n');
 
   if (!fileUrl) {
-    return { text: fallback, source: 'metadata_only', truncated: false };
+    return { text: fallback, source: 'metadata_only', truncated: false, pageCount: null, wordCount: 0 };
   }
 
   try {
     const pdfPath = await resolvePdfPathForResource(resourceId, fileUrl);
     if (!pdfPath) {
-      return { text: fallback, source: 'metadata_only', truncated: false };
+      return { text: fallback, source: 'metadata_only', truncated: false, pageCount: null, wordCount: 0 };
     }
 
-    const raw = (await extractTextFromPdfFile(pdfPath)).replace(/\u0000/g, '').trim();
+    const buf = fs.readFileSync(pdfPath);
+    const data = await pdfParse(buf);
+    const pageCount =
+      typeof (data as any).numpages === 'number' && Number.isFinite((data as any).numpages)
+        ? Math.max(1, Math.floor((data as any).numpages))
+        : null;
+
+    const raw = (typeof (data as any).text === 'string' ? (data as any).text : '').replace(/\u0000/g, '').trim();
     const cleaned = raw.replace(/\s+/g, ' ').trim();
+    const wordCount = cleaned ? cleaned.split(/\s+/).filter(Boolean).length : 0;
 
     if (cleaned.length < 80) {
       return {
         text: `${fallback}\n\n[Extraction PDF — texte quasi vide ou non lisible]\n${raw.slice(0, 4000)}`,
         source: 'metadata_only',
         truncated: false,
+        pageCount,
+        wordCount,
       };
     }
 
@@ -110,12 +120,14 @@ export async function extractCourseTextForSummary(
         text: cleaned.slice(0, MAX_EXTRACTED_COURSE_CHARS),
         source: 'pdf',
         truncated: true,
+        pageCount,
+        wordCount,
       };
     }
 
-    return { text: cleaned, source: 'pdf', truncated: false };
+    return { text: cleaned, source: 'pdf', truncated: false, pageCount, wordCount };
   } catch (e) {
     console.error('[resourcePdfTextService]', e);
-    return { text: fallback, source: 'metadata_only', truncated: false };
+    return { text: fallback, source: 'metadata_only', truncated: false, pageCount: null, wordCount: 0 };
   }
 }

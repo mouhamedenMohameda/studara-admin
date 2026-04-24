@@ -10,6 +10,7 @@
  */
 
 import { Router, type Response } from 'express';
+import { z } from 'zod';
 import { authenticate, AuthRequest } from '../middleware/auth';
 import pool from '../db/pool';
 import { v4 as uuidv4 } from 'uuid';
@@ -26,15 +27,67 @@ import {
 } from '../prompts/courseSummaryPrompt';
 import { extractCourseTextForSummary } from '../services/resourcePdfTextService';
 import { MISSING_GROQ_KEY, resolveGroqApiKey } from '../services/groqService';
+import { deductFromWallet, getWallet } from '../services/subscriptionService';
+import { upload, validateFileType } from '../middleware/upload';
+import { extractUploadText, normalizeExtractedText } from '../services/courseUploadTextService';
+import { generateStructuredCourseSummary, type OutputLanguage, type SummaryLevel } from '../services/courseSummaryStructuredService';
+import { renderCourseSummaryPdf } from '../services/courseSummaryPdfService';
+import { toUserFacingAiError } from '../services/aiUserError';
 
 const router = Router();
 router.use(authenticate);
+
+// In-memory background runner (PM2 single instance). If you need multi-instance, switch to a queue.
+const running: Record<string, boolean> = {};
 
 function entitlementTruthy(value: unknown): boolean {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return value > 0;
   if (typeof value === 'string') return value.toLowerCase() === 'true';
   return false;
+}
+
+function estimateAiSummaryPriceMru(params: {
+  pageCount: number | null;
+  wordCount: number;
+}): { priceMru: number; basis: 'pages' | 'words' | 'fallback' } {
+  const { pageCount, wordCount } = params;
+
+  // Business rule: 2 MRU max for 50 pages => 0.04 MRU / page.
+  // Words rule: 50 pages ~= 25k words => 2 MRU => 0.08 MRU / 1k words.
+  const perPageMru = 0.04;
+  const per1kWordsMru = 0.08;
+
+  const pagesPrice = typeof pageCount === 'number' && pageCount > 0 ? pageCount * perPageMru : null;
+  const wordsPrice = wordCount > 0 ? (wordCount / 1000) * per1kWordsMru : null;
+
+  const raw =
+    pagesPrice == null && wordsPrice == null
+      ? 1
+      : Math.max(pagesPrice ?? 0, wordsPrice ?? 0);
+
+  // Wallet amounts are integers (MRU). Round up and clamp minimum to 1 MRU.
+  let priceMru = Math.max(1, Math.ceil(raw));
+
+  // Hard cap for <= 50 pages.
+  if (pageCount && pageCount <= 50) priceMru = Math.min(priceMru, 2);
+
+  const basis: 'pages' | 'words' | 'fallback' =
+    pagesPrice == null && wordsPrice == null
+      ? 'fallback'
+      : (pagesPrice ?? 0) >= (wordsPrice ?? 0) ? 'pages' : 'words';
+
+  return { priceMru, basis };
+}
+
+async function ensureAiSummaryWalletHasEnough(params: {
+  userId: string;
+  requiredMru: number;
+}): Promise<{ ok: true; balanceMru: number } | { ok: false; balanceMru: number }> {
+  const w = await getWallet(params.userId, 'ai_summary');
+  const balance = w.balanceMru ?? 0;
+  if (balance >= params.requiredMru) return { ok: true, balanceMru: balance };
+  return { ok: false, balanceMru: balance };
 }
 
 // ─── Model definitions (DB-backed with 60s in-memory cache) ──────────────────
@@ -92,6 +145,205 @@ async function getChatModels(): Promise<Record<ChatModelId, ModelDef>> {
 
 // Keep backwards compat export (used in tests)
 export const CHAT_MODELS = MODEL_DEFAULTS;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Résumé intelligent de cours (upload dédié) — /api/v1/ai/course-summaries/*
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.post('/course-summaries/documents', upload.single('file'), validateFileType, async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const file = (req as any).file as Express.Multer.File | undefined;
+    if (!file) return res.status(400).json({ error: 'Missing file' });
+
+    const ins = await pool.query<{ id: string }>(
+      `INSERT INTO ai_course_documents (user_id, original_name, mime_type, size_bytes, storage_path, status)
+       VALUES ($1, $2, $3, $4, $5, 'UPLOADED')
+       RETURNING id`,
+      [userId, file.originalname, file.mimetype || 'application/octet-stream', file.size, file.path],
+    );
+    const documentId = ins.rows[0]!.id;
+    res.json({ documentId, status: 'UPLOADED' });
+
+    if (running[documentId]) return;
+    running[documentId] = true;
+    (async () => {
+      try {
+        await pool.query(
+          `UPDATE ai_course_documents SET status='TEXT_EXTRACTING', error_message=NULL WHERE id=$1 AND user_id=$2`,
+          [documentId, userId],
+        );
+
+        const extracted = await extractUploadText({
+          filePath: file.path,
+          originalName: file.originalname,
+          mimeType: file.mimetype || 'application/octet-stream',
+        });
+        const norm = normalizeExtractedText(extracted.text);
+
+        await pool.query(
+          `UPDATE ai_course_documents
+           SET status='TEXT_READY', extracted_text=$1, extracted_at=NOW(), error_message=NULL
+           WHERE id=$2 AND user_id=$3`,
+          [norm.cleaned, documentId, userId],
+        );
+      } catch (e: any) {
+        await pool.query(
+          `UPDATE ai_course_documents SET status='FAILED', error_message=$1 WHERE id=$2 AND user_id=$3`,
+          [String(e?.message || e), documentId, userId],
+        );
+      } finally {
+        delete running[documentId];
+      }
+    })().catch(() => {});
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.get('/course-summaries/documents/:id', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const r = await pool.query(
+    `SELECT id, status, original_name, mime_type, size_bytes, extracted_at, error_message, created_at
+     FROM ai_course_documents
+     WHERE id=$1 AND user_id=$2
+     LIMIT 1`,
+    [id, userId],
+  );
+  const row = r.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  return res.json({
+    id: row.id,
+    status: row.status,
+    originalName: row.original_name,
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes,
+    extractedAt: row.extracted_at,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+  });
+});
+
+router.post('/course-summaries', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const schema = z.object({
+      documentId: z.string().uuid(),
+      level: z.enum(['simple', 'normal', 'advanced', 'very_synthetic', 'exam_tomorrow']).default('normal'),
+      outputLanguage: z.enum(['fr', 'ar', 'en', 'fr_ar']).default('fr'),
+    });
+    const body = schema.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ error: body.error.flatten() });
+
+    const { documentId, level, outputLanguage } = body.data as {
+      documentId: string;
+      level: SummaryLevel;
+      outputLanguage: OutputLanguage;
+    };
+
+    const doc = await pool.query<{ extracted_text: string | null; status: string; original_name: string }>(
+      `SELECT extracted_text, status, original_name FROM ai_course_documents WHERE id=$1 AND user_id=$2 LIMIT 1`,
+      [documentId, userId],
+    );
+    const d = doc.rows[0];
+    if (!d) return res.status(404).json({ error: 'Document not found' });
+    if (d.status !== 'TEXT_READY' || !d.extracted_text) return res.status(400).json({ error: 'Text not ready yet' });
+
+    const ins = await pool.query<{ id: string }>(
+      `INSERT INTO ai_course_summaries (user_id, document_id, status, level, output_language, input_char_count, started_at)
+       VALUES ($1, $2, 'PENDING', $3, $4, $5, NOW())
+       RETURNING id`,
+      [userId, documentId, level, outputLanguage, d.extracted_text.length],
+    );
+    const summaryId = ins.rows[0]!.id;
+    res.json({ summaryId, status: 'PENDING' });
+
+    if (running[summaryId]) return;
+    running[summaryId] = true;
+    (async () => {
+      try {
+        await pool.query(`UPDATE ai_course_summaries SET status='RUNNING' WHERE id=$1 AND user_id=$2`, [summaryId, userId]);
+        const out = await generateStructuredCourseSummary({
+          titleHint: d.original_name,
+          cleanedText: d.extracted_text!,
+          level,
+          outputLanguage,
+        });
+        await pool.query(
+          `UPDATE ai_course_summaries
+           SET status='COMPLETED', model=$1, output_char_count=$2,
+               result_json=$3::jsonb, warnings_json=$4::jsonb, error_message=NULL, completed_at=NOW()
+           WHERE id=$5 AND user_id=$6`,
+          [
+            out.model,
+            JSON.stringify(out.result).length,
+            JSON.stringify(out.result),
+            JSON.stringify(out.warnings || []),
+            summaryId,
+            userId,
+          ],
+        );
+      } catch (e: any) {
+        const raw = String(e?.message || e);
+        console.error('[ai/course-summaries] generation failed:', raw);
+        const friendly = toUserFacingAiError(raw);
+        await pool.query(
+          `UPDATE ai_course_summaries SET status='FAILED', error_message=$1, completed_at=NOW() WHERE id=$2 AND user_id=$3`,
+          [friendly, summaryId, userId],
+        );
+      } finally {
+        delete running[summaryId];
+      }
+    })().catch(() => {});
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message ?? 'Erreur serveur' });
+  }
+});
+
+router.get('/course-summaries/:id', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const r = await pool.query(
+    `SELECT id, status, level, output_language, model, result_json, warnings_json, error_message, created_at, started_at, completed_at
+     FROM ai_course_summaries
+     WHERE id=$1 AND user_id=$2
+     LIMIT 1`,
+    [id, userId],
+  );
+  const row = r.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  return res.json({
+    id: row.id,
+    status: row.status,
+    level: row.level,
+    outputLanguage: row.output_language,
+    model: row.model,
+    result: row.result_json,
+    warnings: row.warnings_json,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+  });
+});
+
+router.get('/course-summaries/:id/export.pdf', async (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const r = await pool.query<{ status: string; result_json: any }>(
+    `SELECT status, result_json FROM ai_course_summaries WHERE id=$1 AND user_id=$2 LIMIT 1`,
+    [id, userId],
+  );
+  const row = r.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+  if (row.status !== 'COMPLETED' || !row.result_json) return res.status(400).json({ error: 'Not ready' });
+
+  const pdf = await renderCourseSummaryPdf(row.result_json);
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="resume-${id}.pdf"`);
+  return res.send(pdf);
+});
 
 // ─── Helper Groq ──────────────────────────────────────────────────────────────
 // Chat / scan-deck : `resolveGroqApiKey()` (Whisper → GROQ).
@@ -423,11 +675,13 @@ router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
   try {
     const { id } = req.params;
     const forceRegenerate = Boolean((req.body as { regenerate?: boolean } | undefined)?.regenerate);
+    const userId = req.user!.id;
 
     // Fetch resource metadata + file (résumé v2 = texte PDF + prompt pédagogique FR)
     const { rows } = await pool.query(
       `SELECT title, title_ar, description, subject, resource_type, tags, file_url,
-              ai_summary, COALESCE(ai_summary_version, 0)::int AS ai_summary_version
+              ai_summary, COALESCE(ai_summary_version, 0)::int AS ai_summary_version,
+              extracted_page_count, extracted_word_count
        FROM resources WHERE id = $1 AND status = 'approved'`,
       [id],
     );
@@ -445,10 +699,11 @@ router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
         cached: true,
         course_text_source: null,
         course_text_truncated: null,
+        pricing: null,
       });
     }
 
-    const { text: courseBody, source: textSource, truncated } = await extractCourseTextForSummary(
+    const { text: courseBody, source: textSource, truncated, pageCount, wordCount } = await extractCourseTextForSummary(
       id,
       resource.file_url,
       {
@@ -460,6 +715,32 @@ router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
         tags: resource.tags || [],
       },
     );
+
+    // Persist extraction metrics (best-effort, may not exist pre-migration).
+    try {
+      await pool.query(
+        `UPDATE resources SET extracted_page_count = COALESCE($1, extracted_page_count),
+                              extracted_word_count = COALESCE($2, extracted_word_count)
+         WHERE id = $3`,
+        [pageCount, wordCount || null, id],
+      );
+    } catch {
+      /* ignore */
+    }
+
+    const pricing = estimateAiSummaryPriceMru({ pageCount, wordCount });
+    const walletCheck = await ensureAiSummaryWalletHasEnough({ userId, requiredMru: pricing.priceMru });
+    if (!walletCheck.ok) {
+      return res.status(402).json({
+        error: 'wallet_insufficient',
+        code: 'wallet_insufficient',
+        feature_key: 'ai_summary',
+        required_mru: pricing.priceMru,
+        balance_mru: walletCheck.balanceMru,
+        page_count: pageCount,
+        word_count: wordCount,
+      });
+    }
 
     const contextParts: string[] = [];
     if (textSource !== 'pdf') {
@@ -493,6 +774,18 @@ router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
       0.12,
     );
 
+    // Debit wallet after success (best-effort: if wallet rows missing, we still return summary).
+    try {
+      await deductFromWallet(
+        userId,
+        'ai_summary',
+        pricing.priceMru,
+        `Résumé IA — ${pageCount ?? 'n/a'} pages, ${wordCount} mots (${pricing.basis})`,
+      );
+    } catch (e) {
+      console.error('[ai/resources/summary] wallet debit failed', e);
+    }
+
     try {
       await pool.query(
         `UPDATE resources SET ai_summary = $1, ai_summary_version = $2 WHERE id = $3`,
@@ -511,6 +804,12 @@ router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
       cached: false,
       course_text_source: textSource,
       course_text_truncated: truncated,
+      pricing: {
+        price_mru: pricing.priceMru,
+        basis: pricing.basis,
+        page_count: pageCount,
+        word_count: wordCount,
+      },
     });
   } catch (err: any) {
     console.error('[ai/resources/summary]', err);
@@ -518,6 +817,67 @@ router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
       return respondSummaryGroqNotConfigured(res);
     }
     return res.status(500).json({ error: err.message ?? 'Erreur IA' });
+  }
+});
+
+// ─── GET /ai/resources/:id/summary/pricing ────────────────────────────────────
+// Returns estimated price (MRU) based on extracted pages+words (best-effort).
+router.get('/resources/:id/summary/pricing', async (req: AuthRequest, res) => {
+  try {
+    const { id } = req.params;
+    const { rows } = await pool.query(
+      `SELECT file_url, title, title_ar, description, subject, resource_type, tags,
+              extracted_page_count, extracted_word_count
+       FROM resources WHERE id = $1 AND status = 'approved'`,
+      [id],
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Ressource introuvable' });
+    const r = rows[0];
+
+    let pageCount: number | null = r.extracted_page_count ?? null;
+    let wordCount: number = r.extracted_word_count ?? 0;
+
+    // If missing, compute now (may be expensive but cached after).
+    if (!pageCount || !wordCount) {
+      const extracted = await extractCourseTextForSummary(
+        id,
+        r.file_url,
+        {
+          title: r.title,
+          title_ar: r.title_ar,
+          subject: r.subject || 'cours',
+          description: r.description,
+          resource_type: r.resource_type || 'document',
+          tags: r.tags || [],
+        },
+      );
+      pageCount = extracted.pageCount;
+      wordCount = extracted.wordCount;
+      try {
+        await pool.query(
+          `UPDATE resources SET extracted_page_count = COALESCE($1, extracted_page_count),
+                                extracted_word_count = COALESCE($2, extracted_word_count)
+           WHERE id = $3`,
+          [pageCount, wordCount || null, id],
+        );
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const pricing = estimateAiSummaryPriceMru({ pageCount, wordCount });
+    const w = await getWallet(req.user!.id, 'ai_summary');
+
+    return res.json({
+      feature_key: 'ai_summary',
+      page_count: pageCount,
+      word_count: wordCount,
+      price_mru: pricing.priceMru,
+      basis: pricing.basis,
+      wallet_balance_mru: w.balanceMru ?? 0,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message ?? 'Erreur serveur' });
   }
 });
 

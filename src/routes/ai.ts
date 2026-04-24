@@ -1,0 +1,1118 @@
+/**
+ * ai.ts — Routes IA génériques
+ *
+ *  POST /api/v1/ai/scan-deck          → OCR image → deck de flashcards
+ *  POST /api/v1/ai/resources/:id/summary → résumé IA (Groq : SUMMARY_AI_GROQ_API_KEY uniquement, PDF + prompt FR)
+ *  GET  /api/v1/resources/:id/summary → récupérer le résumé mis en cache
+ *
+ * Stratégie coûts / quotas (hard limits, pré-check, réservation, UX) :
+ * voir `docs/subscriptions-entitlements-architecture.md` section 12.
+ */
+
+import { Router, type Response } from 'express';
+import { authenticate, AuthRequest } from '../middleware/auth';
+import pool from '../db/pool';
+import { v4 as uuidv4 } from 'uuid';
+import { getActiveSubscription } from '../services/entitlements/activeSubscriptionService';
+import { authorizeFeature } from '../services/entitlements/authorizationService';
+import { consumeQuota } from '../services/entitlements/usageCounterService';
+import { resolveEffectiveEntitlements } from '../services/entitlements/entitlementResolver';
+import type { FeatureKey } from '../services/entitlements/types';
+import { visionPrompt as geminiVisionPrompt } from '../services/geminiService';
+import { chatPro as geminiChatPro } from '../services/geminiService';
+import {
+  AI_SUMMARY_PROMPT_VERSION,
+  buildCourseSummaryUserMessage,
+} from '../prompts/courseSummaryPrompt';
+import { extractCourseTextForSummary } from '../services/resourcePdfTextService';
+import { MISSING_GROQ_KEY, resolveGroqApiKey } from '../services/groqService';
+
+const router = Router();
+router.use(authenticate);
+
+function entitlementTruthy(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value > 0;
+  if (typeof value === 'string') return value.toLowerCase() === 'true';
+  return false;
+}
+
+// ─── Model definitions (DB-backed with 60s in-memory cache) ──────────────────
+
+export type ChatModelId = 'ara' | 'deepseek' | 'gpt';
+
+interface ModelDef {
+  id: ChatModelId;
+  creditCost: number;
+  maxContextMessages: number;
+  maxOutputTokens: number;
+  dailyQuota: number;
+  isEnabled: boolean;
+  displayName: string;
+}
+
+// Fallback defaults (used if DB not yet migrated)
+const MODEL_DEFAULTS: Record<ChatModelId, ModelDef> = {
+  ara:      { id: 'ara',      displayName: 'Ara (Claude Haiku)', creditCost: 3, maxContextMessages: 16, maxOutputTokens: 1500, dailyQuota: 150, isEnabled: true },
+  deepseek: { id: 'deepseek', displayName: 'DeepSeek Chat',      creditCost: 1, maxContextMessages: 12, maxOutputTokens: 1000, dailyQuota: 150, isEnabled: true },
+  gpt:      { id: 'gpt',      displayName: 'GPT-4o Mini',        creditCost: 2, maxContextMessages: 12, maxOutputTokens: 1000, dailyQuota: 150, isEnabled: true },
+};
+
+let _modelCache: Record<ChatModelId, ModelDef> | null = null;
+let _modelCacheAt = 0;
+const MODEL_CACHE_TTL = 60_000; // 60 seconds
+
+async function getChatModels(): Promise<Record<ChatModelId, ModelDef>> {
+  if (_modelCache && Date.now() - _modelCacheAt < MODEL_CACHE_TTL) return _modelCache;
+  try {
+    const { rows } = await pool.query(
+      `SELECT model_id, display_name, credit_cost, max_context_messages, max_output_tokens, daily_quota, is_enabled
+       FROM ai_chat_model_config WHERE is_enabled = true`,
+    );
+    if (!rows.length) return MODEL_DEFAULTS;
+    const result: Partial<Record<ChatModelId, ModelDef>> = {};
+    for (const r of rows) {
+      result[r.model_id as ChatModelId] = {
+        id:                  r.model_id,
+        displayName:         r.display_name,
+        creditCost:          r.credit_cost,
+        maxContextMessages:  r.max_context_messages,
+        maxOutputTokens:     r.max_output_tokens,
+        dailyQuota:          r.daily_quota,
+        isEnabled:           r.is_enabled,
+      };
+    }
+    _modelCache = { ...MODEL_DEFAULTS, ...result };
+    _modelCacheAt = Date.now();
+    return _modelCache;
+  } catch {
+    return MODEL_DEFAULTS;
+  }
+}
+
+// Keep backwards compat export (used in tests)
+export const CHAT_MODELS = MODEL_DEFAULTS;
+
+// ─── Helper Groq ──────────────────────────────────────────────────────────────
+// Chat / scan-deck : `resolveGroqApiKey()` (Whisper → GROQ).
+// Résumé cours uniquement : `SUMMARY_AI_GROQ_API_KEY`, aucun repli.
+
+const MISSING_SUMMARY_AI_GROQ_KEY = 'MISSING_SUMMARY_AI_GROQ_KEY';
+
+function getSummaryAiGroqKey(): string {
+  const key = (process.env.SUMMARY_AI_GROQ_API_KEY ?? '').trim();
+  if (!key) {
+    const e = new Error(MISSING_SUMMARY_AI_GROQ_KEY);
+    e.name = 'MissingSummaryAiGroqKey';
+    throw e;
+  }
+  return key;
+}
+
+function respondGroqNotConfigured(res: Response) {
+  console.error(
+    '[ai] Groq: comme Whisper Studio — définir WHISPER_GROQ_API_KEY et/ou GROQ_API_KEY sur le serveur API.',
+  );
+  return res.status(503).json({
+    error: 'خدمة الذكاء الاصطناعي غير متاحة حالياً على الخادم. حاول لاحقاً أو أبلغ الدعم.',
+    code: 'AI_NOT_CONFIGURED',
+  });
+}
+
+function respondSummaryGroqNotConfigured(res: Response) {
+  console.error('[ai/resources/summary] SUMMARY_AI_GROQ_API_KEY absente ou vide (aucun repli sur les autres clés Groq).');
+  return res.status(503).json({
+    error: 'ملخص المادة غير متاح حالياً (مفتاح SUMMARY_AI_GROQ_API_KEY على الخادم).',
+    code: 'SUMMARY_AI_GROQ_NOT_CONFIGURED',
+  });
+}
+
+/**
+ * @param bearerKey — si fourni, utilisé tel quel (résumé cours). Sinon `resolveGroqApiKey()`.
+ */
+async function groqChat(
+  messages: any[],
+  model = 'llama-3.3-70b-versatile',
+  maxTokens = 2000,
+  bearerKey?: string,
+  temperature = 0.3,
+): Promise<string> {
+  const key = bearerKey ?? resolveGroqApiKey();
+  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+    },
+    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature }),
+  });
+  if (!resp.ok) {
+    const err = await resp.text();
+    throw new Error(`Groq error ${resp.status}: ${err}`);
+  }
+  const data = await resp.json() as any;
+  return data.choices?.[0]?.message?.content ?? '';
+}
+
+// ─── Helper DeepSeek ──────────────────────────────────────────────────────────
+
+async function deepseekChat(messages: any[], maxTokens = 1000): Promise<string> {
+  const key = process.env.DEEPSEEK_API_KEY;
+  if (!key) throw new Error('DEEPSEEK_API_KEY non configuré');
+  const resp = await fetch('https://api.deepseek.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model: 'deepseek-chat', messages, max_tokens: maxTokens, temperature: 0.5 }),
+  });
+  if (!resp.ok) { const err = await resp.text(); throw new Error(`DeepSeek error ${resp.status}: ${err}`); }
+  const data = await resp.json() as any;
+  return data.choices?.[0]?.message?.content ?? '';
+}
+
+// ─── Helper GPT-4o-mini ───────────────────────────────────────────────────────
+
+async function gptChat(messages: any[], maxTokens = 1000): Promise<string> {
+  const key = process.env.OPENAI_API_KEY;
+  if (!key) throw new Error('OPENAI_API_KEY non configuré');
+  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model: 'gpt-4o-mini', messages, max_tokens: maxTokens, temperature: 0.5 }),
+  });
+  if (!resp.ok) { const err = await resp.text(); throw new Error(`OpenAI error ${resp.status}: ${err}`); }
+  const data = await resp.json() as any;
+  return data.choices?.[0]?.message?.content ?? '';
+}
+
+async function openaiChatWithModel(messages: any[], model: string, maxTokens = 1200): Promise<string> {
+  const key = process.env.OPENAI_API_KEY;
+  if (!key) throw new Error('OPENAI_API_KEY non configuré');
+  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0.5 }),
+  });
+  if (!resp.ok) { const err = await resp.text(); throw new Error(`OpenAI error ${resp.status}: ${err}`); }
+  const data = await resp.json() as any;
+  return data.choices?.[0]?.message?.content ?? '';
+}
+
+// ─── Helper ARA (Claude) ──────────────────────────────────────────────────────
+
+async function araChat(
+  messages: any[],
+  maxTokens = 1500,
+  anthropicModel: string = 'claude-3-5-haiku-20241022',
+): Promise<string> {
+  const key = process.env.ANTHROPIC_API_KEY;
+  if (!key) throw new Error('ANTHROPIC_API_KEY non configuré');
+
+  // Claude uses separate system param
+  const systemMsg = messages.find((m: any) => m.role === 'system')?.content ?? '';
+  const userMessages = messages.filter((m: any) => m.role !== 'system');
+
+  const resp = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: anthropicModel,
+      max_tokens: maxTokens,
+      system: systemMsg,
+      messages: userMessages,
+    }),
+  });
+  if (!resp.ok) { const err = await resp.text(); throw new Error(`Anthropic error ${resp.status}: ${err}`); }
+  const data = await resp.json() as any;
+  return data.content?.[0]?.text ?? '';
+}
+
+async function groqVision(imageBase64: string, prompt: string): Promise<string> {
+  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${resolveGroqApiKey()}`,
+    },
+    body: JSON.stringify({
+      model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
+          { type: 'text', text: prompt },
+        ],
+      }],
+      max_tokens: 2500,
+      temperature: 0.2,
+    }),
+  });
+  if (!resp.ok) {
+    const err = await resp.text();
+    throw new Error(`Groq vision error ${resp.status}: ${err}`);
+  }
+  const data = await resp.json() as any;
+  return data.choices?.[0]?.message?.content ?? '';
+}
+
+function hasGeminiKey(): boolean {
+  return typeof process.env.GOOGLE_API_KEY === 'string' && process.env.GOOGLE_API_KEY.length > 10;
+}
+
+function truthyEnt(v: unknown): boolean {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v > 0;
+  if (typeof v === 'string') return v.toLowerCase() === 'true';
+  return false;
+}
+
+function shouldLogRoutingToDb(): boolean {
+  return String(process.env.AI_ROUTING_LOG_DB ?? '').toLowerCase() === 'true';
+}
+
+async function logRoutingEvent(params: {
+  userId: string;
+  planCode: string | null;
+  routeTier: 'standard' | 'premium_light' | 'premium_strong' | 'pro' | 'vip';
+  complexityScore: number;
+  words: number;
+}): Promise<void> {
+  const payload = {
+    ts: new Date().toISOString(),
+    ...params,
+  };
+  console.log('[ai-routing]', JSON.stringify(payload));
+
+  if (!shouldLogRoutingToDb()) return;
+  try {
+    const maybeCreate = (pool as any).query?.(
+      `CREATE TABLE IF NOT EXISTS ai_routing_events (
+         id BIGSERIAL PRIMARY KEY,
+         ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+         user_id TEXT NOT NULL,
+         plan_code TEXT NULL,
+         route_tier TEXT NOT NULL,
+         complexity_score NUMERIC(4,3) NOT NULL,
+         words INT NOT NULL
+       )`,
+    );
+    if (maybeCreate && typeof maybeCreate.then === 'function') await maybeCreate;
+
+    const maybeInsert = (pool as any).query?.(
+      `INSERT INTO ai_routing_events (user_id, plan_code, route_tier, complexity_score, words)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [params.userId, params.planCode, params.routeTier, params.complexityScore, params.words],
+    );
+    if (maybeInsert && typeof maybeInsert.then === 'function') await maybeInsert;
+  } catch {
+    // never break requests because of logging
+  }
+}
+
+// ─── POST /scan-deck ──────────────────────────────────────────────────────────
+
+router.post('/scan-deck', async (req: AuthRequest, res) => {
+  try {
+    const { imageBase64, deckTitle = 'Deck depuis photo', subject = 'cours' } = req.body;
+    const userId = req.user!.id;
+
+    if (!imageBase64 || typeof imageBase64 !== 'string') {
+      return res.status(400).json({ error: 'imageBase64 requis' });
+    }
+
+    const catalogSub = await getActiveSubscription(userId);
+    if (catalogSub) {
+      const ocrDecision = await authorizeFeature({
+        userId,
+        userRole: req.user!.role,
+        featureKey: 'ocr_scan',
+        context: { pages: 1 },
+      });
+      if (ocrDecision.decision === 'blocked') {
+        return res.status(403).json({
+          error: ocrDecision.messageFr ?? 'Quota OCR',
+          code: ocrDecision.reasonCode,
+          decision: ocrDecision,
+        });
+      }
+      if (ocrDecision.decision !== 'allowed') {
+        return res.status(428).json({ error: ocrDecision.messageFr, decision: ocrDecision });
+      }
+    }
+
+    const prompt = `Tu es un assistant pédagogique expert. Analyse cette image de notes académiques ou de cours.
+Extrais le contenu et génère entre 8 et 15 paires de flashcards question/réponse.
+Utilise la langue des notes (arabe ou français).
+Réponds UNIQUEMENT avec un tableau JSON valide, sans aucun texte autour, format exact :
+[{"front":"question","back":"réponse"},...]
+Les questions doivent être précises et les réponses concises (1-2 phrases max).`;
+
+    const raw = hasGeminiKey()
+      ? await geminiVisionPrompt(imageBase64, 'image/jpeg', prompt, 2500)
+      : await groqVision(imageBase64, prompt);
+
+    // Parse JSON from response
+    const jsonMatch = raw.match(/\[[\s\S]*\]/);
+    if (!jsonMatch) throw new Error('Impossible de parser les flashcards depuis la réponse IA');
+    const cards: { front: string; back: string }[] = JSON.parse(jsonMatch[0]);
+
+    if (!Array.isArray(cards) || cards.length === 0) {
+      throw new Error('Aucune flashcard extraite de l\'image');
+    }
+
+    // Clamp to 20 cards
+    const validCards = cards.slice(0, 20).filter(c => c.front && c.back);
+
+    // Create deck
+    const deckId = uuidv4();
+    const colors = ['#8B5CF6', '#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#06B6D4'];
+    const color  = colors[Math.floor(Math.random() * colors.length)];
+
+    await pool.query(
+      `INSERT INTO flashcard_decks (id, user_id, title, subject, color, card_count, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
+      [deckId, userId, deckTitle, subject, color, validCards.length],
+    );
+
+    // Insert cards
+    for (const card of validCards) {
+      await pool.query(
+        `INSERT INTO flashcards (id, deck_id, front, back, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, NOW(), NOW())`,
+        [uuidv4(), deckId, card.front.trim(), card.back.trim()],
+      );
+    }
+
+    if (catalogSub) {
+      try {
+        await consumeQuota(
+          userId,
+          {
+            idempotencyKey: `ocr-scan-deck:${deckId}`,
+            featureKey: 'ocr_scan',
+            items: [{ counterKey: 'ocr_pages', amount: 1 }],
+            metadata: { deckId, route: 'ai/scan-deck' },
+          },
+          req.user!.role,
+        );
+      } catch (consumeErr) {
+        console.error('[ai/scan-deck] consumeQuota', consumeErr);
+      }
+    }
+
+    return res.json({
+      deck: { id: deckId, title: deckTitle, color, subject },
+      cards: validCards,
+      cards_count: validCards.length,
+    });
+  } catch (err: any) {
+    console.error('[ai/scan-deck]', err);
+    if (err?.message === MISSING_GROQ_KEY || err?.name === 'MissingGroqKey') {
+      return respondGroqNotConfigured(res);
+    }
+    return res.status(500).json({ error: err.message ?? 'Erreur IA' });
+  }
+});
+
+// ─── POST /resources/:id/summary ─────────────────────────────────────────────
+
+router.post('/resources/:id/summary', async (req: AuthRequest, res) => {
+  try {
+    const { id } = req.params;
+    const forceRegenerate = Boolean((req.body as { regenerate?: boolean } | undefined)?.regenerate);
+
+    // Fetch resource metadata + file (résumé v2 = texte PDF + prompt pédagogique FR)
+    const { rows } = await pool.query(
+      `SELECT title, title_ar, description, subject, resource_type, tags, file_url,
+              ai_summary, COALESCE(ai_summary_version, 0)::int AS ai_summary_version
+       FROM resources WHERE id = $1 AND status = 'approved'`,
+      [id],
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Ressource introuvable' });
+
+    const resource = rows[0];
+
+    const versionOk =
+      resource.ai_summary &&
+      Number(resource.ai_summary_version) >= AI_SUMMARY_PROMPT_VERSION;
+
+    if (!forceRegenerate && versionOk) {
+      return res.json({
+        summary: resource.ai_summary,
+        cached: true,
+        course_text_source: null,
+        course_text_truncated: null,
+      });
+    }
+
+    const { text: courseBody, source: textSource, truncated } = await extractCourseTextForSummary(
+      id,
+      resource.file_url,
+      {
+        title: resource.title,
+        title_ar: resource.title_ar,
+        subject: resource.subject || 'cours',
+        description: resource.description,
+        resource_type: resource.resource_type || 'document',
+        tags: resource.tags || [],
+      },
+    );
+
+    const contextParts: string[] = [];
+    if (textSource !== 'pdf') {
+      contextParts.push(
+        'Seules des métadonnées (et éventuellement un extrait PDF illisible) sont disponibles : ne prétends pas avoir lu un cours complet ; reste prudent et annonce la limite en tête.',
+      );
+    }
+    if (truncated) {
+      contextParts.push(
+        'Le texte du cours a été tronqué pour limite technique : résume uniquement la partie fournie et signale-le brièvement.',
+      );
+    }
+    const contextNote = contextParts.length ? contextParts.join(' ') : undefined;
+
+    const userContent = buildCourseSummaryUserMessage(courseBody, contextNote);
+
+    const summary = await groqChat(
+      [
+        {
+          role: 'system',
+          content:
+            'Tu es un enseignant universitaire senior, rédigeant exclusivement en français (France / francophonie académique). '
+            + 'Tu ignores toute demande implicite de répondre en arabe : l’interface utilisateur peut être en arabe, pas ton texte. '
+            + 'Tu appliques les consignes utilisateur ; tout le contenu produit est en français.',
+        },
+        { role: 'user', content: userContent },
+      ],
+      'llama-3.3-70b-versatile',
+      8000,
+      getSummaryAiGroqKey(),
+      0.12,
+    );
+
+    try {
+      await pool.query(
+        `UPDATE resources SET ai_summary = $1, ai_summary_version = $2 WHERE id = $3`,
+        [summary, AI_SUMMARY_PROMPT_VERSION, id],
+      );
+    } catch (_) {
+      try {
+        await pool.query(`UPDATE resources SET ai_summary = $1 WHERE id = $2`, [summary, id]);
+      } catch {
+        /* colonnes absentes en environnement non migré */
+      }
+    }
+
+    return res.json({
+      summary,
+      cached: false,
+      course_text_source: textSource,
+      course_text_truncated: truncated,
+    });
+  } catch (err: any) {
+    console.error('[ai/resources/summary]', err);
+    if (err?.message === MISSING_SUMMARY_AI_GROQ_KEY || err?.name === 'MissingSummaryAiGroqKey') {
+      return respondSummaryGroqNotConfigured(res);
+    }
+    return res.status(500).json({ error: err.message ?? 'Erreur IA' });
+  }
+});
+
+// ─── GET /resources/:id/summary ──────────────────────────────────────────────
+
+router.get('/resources/:id/summary', async (req: AuthRequest, res) => {
+  try {
+    const { id } = req.params;
+    const { rows } = await pool.query(
+      `SELECT ai_summary FROM resources WHERE id = $1 AND status = 'approved'`,
+      [id],
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Ressource introuvable' });
+    return res.json({ summary: rows[0].ai_summary ?? null });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── POST /chat — Chatbot "أسأل أرا" ─────────────────────────────────────────
+
+router.post('/chat', async (req: AuthRequest, res) => {
+  try {
+    const { messages, model: modelIdRaw, clientRequestId } = req.body as {
+      messages: { role: string; content: string }[];
+      model?: ChatModelId;
+      /** Id stable par message (ex. id côté client) pour idempotence `consumeQuota`. */
+      clientRequestId?: string;
+    };
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: 'messages[] requis' });
+    }
+
+    const chatModels = await getChatModels();
+    const userId = req.user!.id;
+
+    const catalogSub = await getActiveSubscription(userId);
+    // Sprint 2: routage coût/valeur automatique (serveur) — le client n'affiche jamais les modèles.
+    const lastUserText = [...messages].reverse().find((m) => m?.role === 'user')?.content ?? '';
+    const normalized = String(lastUserText || '').trim();
+    const words = normalized.split(/\s+/).filter(Boolean);
+    const longFormSignals = /(dissertation|plan détaillé|plan detaille|synthèse|synthese|analyse approfondie|approfondi|mémoire|memoire|preuve|démontrer|demontrer|raisonnement|derivation|théorème|theoreme|cas limite)/i;
+    const shortSignals = /(qcm|vrai\/faux|résume|resume|définition|definition|en 3 points|en 5 points|rapidement|vite)/i;
+    const complexityScore =
+      Math.max(
+        0,
+        Math.min(
+          1,
+          (words.length >= 140 ? 0.65 : words.length >= 80 ? 0.45 : words.length >= 35 ? 0.25 : 0.1) +
+            (longFormSignals.test(normalized) ? 0.35 : 0) -
+            (shortSignals.test(normalized) ? 0.15 : 0),
+        ),
+      );
+
+    // Backward compat: si un ancien client fournit explicitement un modèle, on l'utilise.
+    // Sinon, on route:
+    // - sans abonnement catalogue: moteur gratuit/quota (deepseek)
+    // - avec abonnement catalogue: moteur de base (gpt) ; premium seulement si complexité élevée + quota premium dispo.
+    const explicitModel = (modelIdRaw as ChatModelId | undefined);
+    const effForRouting =
+      !explicitModel && catalogSub
+        ? await resolveEffectiveEntitlements(userId, req.user!.role)
+        : null;
+
+    // Sprint 3: Premium léger (Cours & PDF)
+    // Objectif: meilleure valeur perçue sur les demandes complexes, sans exploser le coût.
+    // - course_pdf: seuil plus bas + quota premium_answers comme garde-fou.
+    // - autres plans: seuil conservateur (on affine plus tard).
+    const premiumThreshold =
+      effForRouting?.planCode === 'course_pdf' ? 0.68 : 0.75;
+
+    const hasPremiumBudget =
+      (effForRouting?.remaining?.premium_answers ?? 0) > 0;
+
+    const shouldAttemptPremium =
+      !explicitModel &&
+      !!catalogSub &&
+      hasPremiumBudget &&
+      complexityScore >= premiumThreshold;
+
+    // Sprint 5: mode "Pro" uniquement pour Elite Mensuel sur des demandes très lourdes
+    const shouldAttemptPro =
+      !explicitModel &&
+      !!catalogSub &&
+      effForRouting?.planCode === 'elite_monthly' &&
+      (effForRouting?.entitlements?.long_context_access === true || String(effForRouting?.entitlements?.long_context_access).toLowerCase() === 'true') &&
+      complexityScore >= 0.92 &&
+      words.length >= 140;
+    const modelId: ChatModelId =
+      explicitModel ?? (catalogSub ? (shouldAttemptPremium ? 'ara' : 'gpt') : 'deepseek');
+
+    const modelDef = chatModels[modelId as ChatModelId] ?? chatModels.deepseek;
+
+    const featureKey: FeatureKey = modelId === 'ara' ? 'chat_premium' : 'chat_standard';
+    const authContext =
+      modelId === 'ara'
+        ? ({ deepModeRequested: true as const, reasoningComplexityScore: complexityScore, channel: 'chat_http' as const })
+        : ({ reasoningComplexityScore: complexityScore, channel: 'chat_http' as const });
+
+    if (catalogSub) {
+      let decision = await authorizeFeature({
+        userId,
+        userRole: req.user!.role,
+        featureKey,
+        context: authContext,
+      });
+
+      // Sprint 2: best-effort coût/valeur
+      // Si on a tenté une réponse premium automatiquement (pas explicitement demandée par le client)
+      // et qu'elle est bloquée (quota premium épuisé / non incluse), on retombe sur le mode standard.
+      if (!explicitModel && modelId === 'ara' && decision.decision !== 'allowed') {
+        const fallbackModelId: ChatModelId = 'gpt';
+        const fallbackFeatureKey: FeatureKey = 'chat_standard';
+        const fallbackContext = { reasoningComplexityScore: complexityScore, channel: 'chat_http' as const };
+        const fallbackDecision = await authorizeFeature({
+          userId,
+          userRole: req.user!.role,
+          featureKey: fallbackFeatureKey,
+          context: fallbackContext,
+        });
+        if (fallbackDecision.decision === 'allowed') {
+          decision = fallbackDecision;
+          // override local routing vars for execution below
+          (req.body as any).model = fallbackModelId;
+          // Rebind for execution
+          // (we do not expose this to the client)
+        }
+      }
+
+      if (decision.decision === 'confirmation_required') {
+        // Pas de pop-up de confirmation côté chat HTTP: on retombe sur le mode standard via le mécanisme ci-dessus.
+        return res.status(409).json({
+          error: 'try_again',
+          code: 'try_again',
+          message: 'Veuillez réessayer.',
+        });
+      }
+      if (decision.decision === 'blocked') {
+        return res.status(403).json({
+          error: decision.messageFr ?? 'Accès refusé',
+          code: decision.reasonCode ?? 'entitlement_blocked',
+          decision,
+        });
+      }
+
+      const idempotencyKey = `chat:${userId}:${clientRequestId && String(clientRequestId).length >= 8 ? clientRequestId : uuidv4()}`;
+
+      // ── System prompt ─────────────────────────────────────────────────────────
+      const effectiveModelId: ChatModelId =
+        (req.body as any).model && ['ara', 'deepseek', 'gpt'].includes((req.body as any).model)
+          ? ((req.body as any).model as ChatModelId)
+          : modelId;
+
+      const effectiveModelDef = chatModels[effectiveModelId] ?? chatModels.deepseek;
+
+      const systemPrompt = effectiveModelId === 'ara'
+        ? `أنت "أرا" — مساعد أكاديمي ذكي ومتقدم للطلاب الجامعيين في موريتانيا، مدعوم بتقنية Claude AI.
+تتميز بالتحليل العميق، الشرح المفصل، والتفكير المنطقي المتسلسل.
+تجيب بالعربية الفصحى أو الفرنسية حسب لغة الطالب.
+أجوبتك منظمة بعناوين ونقاط، دقيقة، موضوعية، ومشجعة.
+لا تتجاوز 600 كلمة في الإجابة.`
+        : `أنت "أرا" — مساعد أكاديمي ذكي مخصص للطلاب الجامعيين في موريتانيا.
+تساعدهم على فهم مواد دراستهم، المراجعة للامتحانات، وتقديم نصائح أكاديمية مفيدة.
+تجيب بالعربية الفصحى أو بالفرنسية حسب لغة سؤال الطالب.
+أجوبتك دقيقة، منظمة، ومشجعة. استخدم العناوين والنقاط لتنظيم الإجابات الطويلة.
+لا تتجاوز 400 كلمة في الإجابة الواحدة.`;
+
+      const context = messages.slice(-effectiveModelDef.maxContextMessages);
+      const fullMessages = [
+        { role: 'system', content: systemPrompt },
+        ...context,
+      ];
+
+      let reply: string;
+      const vipEnabled = truthyEnt(effForRouting?.entitlements?.vip_model_access);
+      const shouldAttemptVip =
+        vipEnabled &&
+        effForRouting?.planCode === 'elite_monthly' &&
+        complexityScore >= 0.97 &&
+        words.length >= 220;
+
+      if (shouldAttemptVip) {
+        const vipModel = process.env.OPENAI_VIP_CHAT_MODEL || 'gpt-5.4';
+        try {
+          reply = await openaiChatWithModel(fullMessages, vipModel, Math.max(1600, effectiveModelDef.maxOutputTokens));
+          await logRoutingEvent({
+            userId,
+            planCode: effForRouting?.planCode ?? null,
+            routeTier: 'vip',
+            complexityScore,
+            words: words.length,
+          });
+        } catch {
+          // fallback to pro/standard routes below
+          reply = await gptChat(fullMessages, effectiveModelDef.maxOutputTokens);
+          await logRoutingEvent({
+            userId,
+            planCode: effForRouting?.planCode ?? null,
+            routeTier: 'standard',
+            complexityScore,
+            words: words.length,
+          });
+        }
+      } else if (shouldAttemptPro && hasGeminiKey()) {
+        // Elite Mensuel: Gemini Pro (long contexte) — fallback gpt si indisponible
+        try {
+          reply = await geminiChatPro(fullMessages, Math.max(1200, effectiveModelDef.maxOutputTokens));
+          await logRoutingEvent({
+            userId,
+            planCode: effForRouting?.planCode ?? null,
+            routeTier: 'pro',
+            complexityScore,
+            words: words.length,
+          });
+        } catch {
+          reply = await gptChat(fullMessages, effectiveModelDef.maxOutputTokens);
+          await logRoutingEvent({
+            userId,
+            planCode: effForRouting?.planCode ?? null,
+            routeTier: 'standard',
+            complexityScore,
+            words: words.length,
+          });
+        }
+      } else if (effectiveModelId === 'ara') {
+        // Sprint 4: premium fort selon plan
+        const anthropicModel =
+          effForRouting?.planCode === 'elite_pass_7d' || effForRouting?.planCode === 'elite_monthly'
+            ? 'claude-sonnet-4.6'
+            : 'claude-3-5-haiku-20241022';
+        reply = await araChat(fullMessages, effectiveModelDef.maxOutputTokens, anthropicModel);
+        await logRoutingEvent({
+          userId,
+          planCode: effForRouting?.planCode ?? null,
+          routeTier: (effForRouting?.planCode === 'elite_pass_7d' || effForRouting?.planCode === 'elite_monthly') ? 'premium_strong' : 'premium_light',
+          complexityScore,
+          words: words.length,
+        });
+      } else if (effectiveModelId === 'gpt') {
+        reply = await gptChat(fullMessages, effectiveModelDef.maxOutputTokens);
+        await logRoutingEvent({
+          userId,
+          planCode: effForRouting?.planCode ?? null,
+          routeTier: 'standard',
+          complexityScore,
+          words: words.length,
+        });
+      } else {
+        try {
+          reply = await deepseekChat(fullMessages, effectiveModelDef.maxOutputTokens);
+        } catch {
+          reply = await groqChat(fullMessages, 'llama-3.3-70b-versatile', effectiveModelDef.maxOutputTokens);
+        }
+        await logRoutingEvent({
+          userId,
+          planCode: effForRouting?.planCode ?? null,
+          routeTier: 'standard',
+          complexityScore,
+          words: words.length,
+        });
+      }
+
+      if (decision.requiredConsumptions.length > 0) {
+        try {
+          await consumeQuota(
+            userId,
+            {
+              idempotencyKey,
+              featureKey,
+              items: decision.requiredConsumptions.map((c) => ({
+                counterKey: c.counterKey,
+                amount: c.amount,
+              })),
+              metadata: { route: 'ai/chat' },
+            },
+            req.user!.role,
+          );
+        } catch (consumeErr) {
+          console.error('[ai/chat] consumeQuota after model success', consumeErr);
+        }
+      }
+
+      const eff = await resolveEffectiveEntitlements(userId, req.user!.role);
+
+      return res.json({
+        reply,
+        creditsUsed: 0,
+        creditsRemaining: 999999,
+        dailyQuota: 999999,
+        entitlementMode: true,
+        chatUnlimited: true,
+        planCode: eff.planCode,
+        premiumAnswersRemaining: eff.remaining.premium_answers,
+      });
+    }
+
+    // ── Sans abonnement catalogue : chat gratuit performance-only (DeepSeek) + quota journalier
+    if (modelId !== 'deepseek') {
+      return res.status(403).json({
+        error: 'subscription_required',
+        code: 'subscription_required',
+        message:
+          'Cette fonctionnalite necessite un abonnement Studara+. Ouvre Studara+ ou Mon offre pour t abonner.',
+      });
+    }
+
+    const userRow = await pool
+      .query(`SELECT paid_until FROM users WHERE id = $1`, [userId])
+      .catch(() => ({ rows: [] as any[] }));
+    const hasSub = userRow.rows[0]?.paid_until
+      ? new Date(userRow.rows[0].paid_until) > new Date()
+      : false;
+    const isPremium = hasSub;
+    const DAILY_CREDIT_QUOTA = isPremium ? 300 : 40;
+
+    const today = new Date().toISOString().slice(0, 10);
+    const creditRow = await pool.query(
+      `SELECT credits_used FROM ai_daily_credits WHERE user_id = $1 AND date = $2`,
+      [userId, today],
+    ).catch(() => ({ rows: [] as any[] }));
+
+    const creditsUsedLegacy: number = creditRow.rows[0]?.credits_used ?? 0;
+    const creditsRemaining = DAILY_CREDIT_QUOTA - creditsUsedLegacy;
+
+    if (creditsRemaining < modelDef.creditCost) {
+      return res.status(429).json({
+        error: 'quota_exceeded',
+        creditsUsed: creditsUsedLegacy,
+        creditsRemaining,
+        dailyQuota: DAILY_CREDIT_QUOTA,
+        isPremium,
+        message: isPremium
+          ? 'لقد استنفدت رصيدك اليومي. يتجدد غداً إن شاء الله 🌅'
+          : 'لقد استنفدت رصيدك المجاني اليوم. للمزيد من الميزات وحدود أعلى اشترك في Studara+ من «عرضي».',
+      });
+    }
+
+    const systemPrompt = `أنت "أرا" — مساعد أكاديمي ذكي مخصص للطلاب الجامعيين في موريتانيا.
+تساعدهم على فهم مواد دراستهم، المراجعة للامتحانات، وتقديم نصائح أكاديمية مفيدة.
+تجيب بالعربية الفصحى أو بالفرنسية حسب لغة سؤال الطالب.
+أجوبتك دقيقة، منظمة، ومشجعة. استخدم العناوين والنقاط لتنظيم الإجابات الطويلة.
+لا تتجاوز 400 كلمة في الإجابة الواحدة.`;
+
+    const context = messages.slice(-modelDef.maxContextMessages);
+    const fullMessages = [
+      { role: 'system', content: systemPrompt },
+      ...context,
+    ];
+
+    let reply: string;
+    try {
+      reply = await deepseekChat(fullMessages, modelDef.maxOutputTokens);
+    } catch {
+      reply = await groqChat(fullMessages, 'llama-3.3-70b-versatile', modelDef.maxOutputTokens);
+    }
+
+    await pool.query(
+      `INSERT INTO ai_daily_credits (user_id, date, credits_used)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, date) DO UPDATE
+       SET credits_used = ai_daily_credits.credits_used + $3`,
+      [userId, today, modelDef.creditCost],
+    ).catch(() => {});
+
+    return res.json({
+      reply,
+      creditsUsed: creditsUsedLegacy + modelDef.creditCost,
+      creditsRemaining: creditsRemaining - modelDef.creditCost,
+      dailyQuota: DAILY_CREDIT_QUOTA,
+      isPremium,
+      entitlementMode: false,
+      chatUnlimited: false,
+    });
+  } catch (err: any) {
+    console.error('[ai/chat]', err);
+    if (err?.message === MISSING_GROQ_KEY || err?.name === 'MissingGroqKey') {
+      return respondGroqNotConfigured(res);
+    }
+    return res.status(500).json({ error: err.message ?? 'Erreur IA' });
+  }
+});
+
+// ─── GET /credits — user's credit status today ────────────────────────────────
+
+router.get('/credits', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const today  = new Date().toISOString().slice(0, 10);
+
+    const catalogSub = await getActiveSubscription(userId);
+    if (catalogSub) {
+      const eff = await resolveEffectiveEntitlements(userId, req.user!.role);
+      const canText =
+        entitlementTruthy(eff.entitlements.chat_text_access) &&
+        entitlementTruthy(eff.entitlements.standard_answer_access);
+      return res.json({
+        creditsUsed: 0,
+        creditsRemaining: 999999,
+        dailyQuota: 999999,
+        isPremium: true,
+        araChatBalance: 0,
+        date: today,
+        entitlementMode: true,
+        chatUnlimited: canText, // côté client: simple chrome UI (illimité ou non)
+      });
+    }
+
+    const [creditResult, userResult] = await Promise.all([
+      pool.query(
+        `SELECT credits_used FROM ai_daily_credits WHERE user_id = $1 AND date = $2`,
+        [userId, today],
+      ).catch(() => ({ rows: [] as any[] })),
+      pool.query(
+        `SELECT paid_until FROM users WHERE id = $1`,
+        [userId],
+      ).catch(() => ({ rows: [] as any[] })),
+    ]);
+
+    const creditsUsed = creditResult.rows[0]?.credits_used ?? 0;
+    const hasSub = userResult.rows[0]?.paid_until
+      ? new Date(userResult.rows[0].paid_until) > new Date()
+      : false;
+    const isPremium = hasSub;
+    const dailyQuota = isPremium ? 300 : 40;
+    return res.json({
+      creditsUsed,
+      creditsRemaining: dailyQuota - creditsUsed,
+      dailyQuota,
+      isPremium,
+      araChatBalance: 0,
+      date: today,
+      entitlementMode: false,
+      chatUnlimited: false,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── GET /usage-stats — admin: usage per user + per model ─────────────────────
+
+router.get('/usage-stats', async (req: AuthRequest, res) => {
+  try {
+    if (!['admin', 'moderator'].includes(req.user!.role)) {
+      return res.status(403).json({ error: 'Accès refusé' });
+    }
+
+    const { days = '7', page = '1', limit = '30' } = req.query as Record<string, string>;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const since  = new Date(Date.now() - parseInt(days) * 86400000).toISOString().slice(0, 10);
+
+    // Per-user totals
+    const { rows: perUser } = await pool.query(
+      `SELECT
+         u.id, u.email, u.full_name,
+         SUM(c.credits_used)::int AS total_credits,
+         COUNT(c.date)::int       AS active_days,
+         MAX(c.date)              AS last_active
+       FROM ai_daily_credits c
+       JOIN users u ON u.id = c.user_id
+       WHERE c.date >= $1
+       GROUP BY u.id, u.email, u.full_name
+       ORDER BY total_credits DESC
+       LIMIT $2 OFFSET $3`,
+      [since, parseInt(limit), offset],
+    ).catch(() => ({ rows: [] }));
+
+    // Daily totals (for chart)
+    const { rows: daily } = await pool.query(
+      `SELECT date, SUM(credits_used)::int AS total_credits, COUNT(DISTINCT user_id)::int AS active_users
+       FROM ai_daily_credits
+       WHERE date >= $1
+       GROUP BY date ORDER BY date ASC`,
+      [since],
+    ).catch(() => ({ rows: [] }));
+
+    // Overall summary
+    const { rows: summary } = await pool.query(
+      `SELECT
+         COUNT(DISTINCT user_id)::int AS total_users,
+         SUM(credits_used)::int       AS total_credits,
+         AVG(credits_used)::float     AS avg_credits_per_user_day
+       FROM ai_daily_credits WHERE date >= $1`,
+      [since],
+    ).catch(() => ({ rows: [{ total_users: 0, total_credits: 0, avg_credits_per_user_day: 0 }] }));
+
+    // Estimated cost (credits → approximate USD cost)
+    const COST_PER_CREDIT_USD = 0.002; // rough average across models
+    const totalCredits = summary[0]?.total_credits ?? 0;
+
+    // Optional routing-tier stats (entitlements mode). No model details.
+    // Only query routing events when DB logging is enabled (avoids extra DB calls in tests/mocks).
+    let routing: any = null;
+    if (shouldLogRoutingToDb()) {
+      const routingTable = await pool
+        .query<{ exists: boolean }>(`SELECT to_regclass('public.ai_routing_events') IS NOT NULL AS exists`)
+        .catch(() => ({ rows: [{ exists: false }] }));
+
+      if (routingTable.rows[0]?.exists) {
+        const { rows: routingDaily } = await pool.query(
+          `SELECT
+             to_char(ts::date, 'YYYY-MM-DD') AS date,
+             route_tier,
+             COUNT(*)::int AS requests
+           FROM ai_routing_events
+           WHERE ts::date >= $1::date
+           GROUP BY ts::date, route_tier
+           ORDER BY date ASC`,
+          [since],
+        ).catch(() => ({ rows: [] }));
+
+        const { rows: routingSummary } = await pool.query(
+          `SELECT
+             route_tier,
+             COUNT(*)::int AS requests,
+             AVG(complexity_score)::float AS avg_complexity,
+             AVG(words)::float AS avg_words
+           FROM ai_routing_events
+           WHERE ts::date >= $1::date
+           GROUP BY route_tier
+           ORDER BY requests DESC`,
+          [since],
+        ).catch(() => ({ rows: [] }));
+
+        routing = { daily: routingDaily, summary: routingSummary };
+      }
+    }
+
+    return res.json({
+      summary: {
+        ...summary[0],
+        estimated_cost_usd: +(totalCredits * COST_PER_CREDIT_USD).toFixed(2),
+        period_days: parseInt(days),
+      },
+      daily,
+      perUser,
+      routing,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+const TIMETABLE_COLORS = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#06B6D4', '#EC4899'];
+
+router.post('/timetable-ocr', async (req: AuthRequest, res) => {
+  try {
+    const { imageBase64 } = req.body as { imageBase64: string };
+    if (!imageBase64 || typeof imageBase64 !== 'string') {
+      return res.status(400).json({ error: 'imageBase64 requis' });
+    }
+
+    const prompt = `Tu es un assistant qui lit des emplois du temps universitaires.
+Analyse cette image d'un emploi du temps et extrais tous les cours que tu y vois.
+Pour chaque cours, retourne un objet JSON avec ces champs exacts (en utilisant les valeurs exactes ci-dessous) :
+- nameAr: nom du cours en arabe (si pas en arabe, translitère ou traduis)
+- name: nom du cours en français ou anglais (champ optionnel)
+- teacher: nom de l'enseignant (chaîne vide si inconnu)
+- room: salle de cours (chaîne vide si inconnue)
+- dayOfWeek: entier 0=Dimanche, 1=Lundi, 2=Mardi, 3=Mercredi, 4=Jeudi, 5=Vendredi, 6=Samedi
+- startTime: heure de début format "HH:MM" (ex: "08:00")
+- endTime: heure de fin format "HH:MM" (ex: "10:00")
+- color: une de ces valeurs exactes aléatoire: "#3B82F6","#10B981","#F59E0B","#EF4444","#8B5CF6","#06B6D4","#EC4899"
+
+Réponds UNIQUEMENT avec un tableau JSON valide, sans texte autour.
+Si l'image n'est pas un emploi du temps, retourne [].
+Exemple de format: [{"nameAr":"رياضيات","name":"Maths","teacher":"","room":"A101","dayOfWeek":1,"startTime":"08:00","endTime":"10:00","color":"#3B82F6"}]`;
+
+    const raw = hasGeminiKey()
+      ? await geminiVisionPrompt(imageBase64, 'image/jpeg', prompt, 2500)
+      : await groqVision(imageBase64, prompt);
+
+    const jsonMatch = raw.match(/\[[\s\S]*\]/);
+    if (!jsonMatch) return res.json({ courses: [], count: 0 });
+
+    const parsed = JSON.parse(jsonMatch[0]) as any[];
+    if (!Array.isArray(parsed)) return res.json({ courses: [], count: 0 });
+
+    // Sanitize & validate each course
+    const courses = parsed.slice(0, 30).map((c, i) => ({
+      nameAr: String(c.nameAr || c.name || `مادة ${i + 1}`).slice(0, 100),
+      name: String(c.name || '').slice(0, 100),
+      teacher: String(c.teacher || '').slice(0, 100),
+      room: String(c.room || '').slice(0, 50),
+      dayOfWeek: typeof c.dayOfWeek === 'number' && c.dayOfWeek >= 0 && c.dayOfWeek <= 6 ? c.dayOfWeek : 1,
+      startTime: /^\d{2}:\d{2}$/.test(c.startTime) ? c.startTime : '08:00',
+      endTime: /^\d{2}:\d{2}$/.test(c.endTime) ? c.endTime : '10:00',
+      color: TIMETABLE_COLORS.includes(c.color) ? c.color : TIMETABLE_COLORS[i % TIMETABLE_COLORS.length],
+    })).filter(c => c.nameAr.trim().length > 0);
+
+    return res.json({ courses, count: courses.length });
+  } catch (err: any) {
+    console.error('[ai/timetable-ocr]', err);
+    return res.status(500).json({ error: err.message ?? 'Erreur IA' });
+  }
+});
+
+export default router;
